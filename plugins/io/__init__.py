@@ -7,6 +7,7 @@ I/O operators.
 """
 import base64
 import contextlib
+import logging
 import multiprocessing.dummy
 import os
 from packaging.version import Version
@@ -18,6 +19,27 @@ import fiftyone.constants as foc
 import fiftyone.core.fields as fof
 import fiftyone.core.media as fom
 import fiftyone.core.storage as fos
+
+# Set up dedicated logger for IO plugin debugging
+io_debug_logger = logging.getLogger("fiftyone_io_plugin_debug")
+io_debug_logger.setLevel(logging.DEBUG)
+
+# Create a file handler that writes to a specific debug file
+io_debug_handler = logging.FileHandler(
+    os.path.expanduser("~/fiftyone_io_debug.log"), mode="a"
+)
+io_debug_handler.setLevel(logging.DEBUG)
+io_debug_formatter = logging.Formatter(
+    "%(asctime)s [%(levelname)s] IO_PLUGIN: %(message)s"
+)
+io_debug_handler.setFormatter(io_debug_formatter)
+
+# Add handler to logger
+io_debug_logger.addHandler(io_debug_handler)
+
+# Prevent propagation to avoid duplicate logs
+io_debug_logger.propagate = False
+
 import fiftyone.core.utils as fou
 import fiftyone.operators as foo
 import fiftyone.operators.types as types
@@ -1667,6 +1689,13 @@ class ExportSamples(foo.Operator):
                 this can also contain keyword arguments for
                 :class:`fiftyone.utils.patches.ImagePatchesExtractor`
         """
+        io_debug_logger.info("🔧 DEBUG: ExportSamples.__call__ called")
+        io_debug_logger.info(f"🔧 DEBUG: sample_collection type: {type(sample_collection)}")
+        io_debug_logger.info(f"🔧 DEBUG: dataset_type: {dataset_type}")
+        io_debug_logger.info(f"🔧 DEBUG: export_dir: {export_dir}")
+        io_debug_logger.info(f"🔧 DEBUG: labels_path: {labels_path}")
+        io_debug_logger.info(f"🔧 DEBUG: label_field: {label_field}")
+        
         if isinstance(sample_collection, fo.DatasetView):
             ctx = dict(view=sample_collection)
         else:
@@ -1714,6 +1743,8 @@ class ExportSamples(foo.Operator):
         return types.Property(inputs, view=types.View(label="Export samples"))
 
     def execute(self, ctx):
+        io_debug_logger.info("🔧 DEBUG: ExportSamples.execute called")
+        io_debug_logger.info(f"🔧 DEBUG: ctx.params: {ctx.params}")
         _export_samples(ctx)
 
 
@@ -2001,76 +2032,210 @@ def _export_samples_inputs(ctx, inputs):
 
 
 def _export_samples(ctx):
-    target = ctx.params.get("target", None)
-    export_dir = _parse_path(ctx, "export_dir")
-    labels_path = _parse_path(ctx, "labels_path")
-    export_type = ctx.params["export_type"]
-    export_media = ctx.params.get("export_media", None)
-    dataset_type = ctx.params.get("dataset_type", None)
-    label_field = ctx.params.get("label_field", None)
-    label_fields = ctx.params.get("label_fields", None)
-    csv_fields = ctx.params.get("csv_fields", None)
-    abs_paths = ctx.params.get("abs_paths", None)
-    manual = ctx.params.get("manual", False)
-    kwargs = ctx.params.get("kwargs", {})
+    import os  # Explicit import to avoid scoping issues
+    io_debug_logger.info("🔧 DEBUG: _export_samples called")
+    io_debug_logger.info(f"🔧 DEBUG: ctx.params = {ctx.params}")
 
-    if _can_export_multiple_fields(dataset_type):
-        label_field = label_fields
+    try:
+        target = ctx.params.get("target", None)
+        export_dir = _parse_path(ctx, "export_dir")
+        labels_path = _parse_path(ctx, "labels_path")
+        export_type = ctx.params["export_type"]
+        export_media = ctx.params.get("export_media", None)
+        dataset_type = ctx.params.get("dataset_type", None)
+        label_field = ctx.params.get("label_field", None)
+        label_fields = ctx.params.get("label_fields", None)
+        csv_fields = ctx.params.get("csv_fields", None)
+        abs_paths = ctx.params.get("abs_paths", None)
+        manual = ctx.params.get("manual", False)
+        kwargs = ctx.params.get("kwargs", {})
 
-    target_view = _get_target_view(ctx, target)
+        # For COCO exports, create directory and JSON file setup
+        if labels_path and dataset_type == "COCO":
+            io_debug_logger.info(f"🔧 DEBUG: COCO export - labels_path: {labels_path}")
+            
+            # Check if the directory already exists
+            if os.path.exists(labels_path):
+                if os.path.isdir(labels_path):
+                    raise ValueError(
+                        f"Directory '{labels_path}' already exists. "
+                        "Please choose a different name or remove the existing directory."
+                    )
+                else:
+                    raise ValueError(
+                        f"File '{labels_path}' already exists. "
+                        "Please choose a different name."
+                    )
+            
+            # Create the directory
+            io_debug_logger.info(f"🔧 DEBUG: Creating directory: {labels_path}")
+            os.makedirs(labels_path, exist_ok=False)
+            
+            # Extract directory name and create JSON filename inside the directory
+            dir_name = os.path.basename(labels_path.rstrip('/'))
+            json_filename = f"{dir_name}.json"
+            new_labels_path = os.path.join(labels_path, json_filename)
+            
+            io_debug_logger.info(f"🔧 DEBUG: Directory name: {dir_name}")
+            io_debug_logger.info(f"🔧 DEBUG: JSON filename: {json_filename}")
+            io_debug_logger.info(f"🔧 DEBUG: Converting labels_path from {labels_path} to {new_labels_path}")
+            
+            # Set export_dir to the same directory for media files
+            if export_dir is None:
+                export_dir = labels_path
+                io_debug_logger.info(f"🔧 DEBUG: Setting export_dir to: {export_dir}")
 
-    if manual:
-        dataset_type = _get_dataset_type(dataset_type)["dataset_type"]
-    elif export_type == "FILEPATHS_ONLY":
-        dataset_type = fot.CSVDataset
-        csv_fields = ["filepath"]
-        export_media = False
-    elif export_type == "MEDIA_ONLY":
-        if target_view.media_type == fom.IMAGE:
-            dataset_type = fot.ImageDirectory
-        elif target_view.media_type == fom.VIDEO:
-            dataset_type = fot.VideoDirectory
+            labels_path = new_labels_path
+        # If labels_path is an existing directory (fallback for other formats), convert to JSON file inside directory
+        elif labels_path and os.path.isdir(labels_path):
+            io_debug_logger.info(f"🔧 DEBUG: labels_path is existing directory: {labels_path}")
+            # Get the directory name and append .json
+            dir_name = os.path.basename(labels_path.rstrip('/'))
+            json_filename = f"{dir_name}.json"
+            new_labels_path = os.path.join(labels_path, json_filename)
+            io_debug_logger.info(f"🔧 DEBUG: Converting labels_path from "
+                               f"{labels_path} to {new_labels_path}")
+
+            # For COCO exports, set export_dir to the same directory for media files
+            if dataset_type == "COCO" and export_dir is None:
+                export_dir = labels_path
+                io_debug_logger.info(f"🔧 DEBUG: Setting export_dir to: {export_dir}")
+
+            labels_path = new_labels_path
+
+        io_debug_logger.info(f"🔧 DEBUG: target: {target}")
+        io_debug_logger.info(f"🔧 DEBUG: export_dir: {export_dir}")
+        io_debug_logger.info(f"🔧 DEBUG: labels_path: {labels_path}")
+        io_debug_logger.info(f"🔧 DEBUG: dataset_type: {dataset_type}")
+        io_debug_logger.info(f"🔧 DEBUG: export_type: {export_type}")
+        io_debug_logger.info(f"🔧 DEBUG: label_field: {label_field}")
+
+        if _can_export_multiple_fields(dataset_type):
+            label_field = label_fields
+
+        target_view = _get_target_view(ctx, target)
+
+        if manual:
+            dataset_type = _get_dataset_type(dataset_type)["dataset_type"]
+        elif export_type == "FILEPATHS_ONLY":
+            dataset_type = fot.CSVDataset
+            csv_fields = ["filepath"]
+            export_media = False
+        elif export_type == "MEDIA_ONLY":
+            if target_view.media_type == fom.IMAGE:
+                dataset_type = fot.ImageDirectory
+            elif target_view.media_type == fom.VIDEO:
+                dataset_type = fot.VideoDirectory
+            else:
+                dataset_type = fot.MediaDirectory
+
+            labels_path = None
+            label_field = None
+            export_media = True
+        elif export_type == "LABELS_ONLY":
+            dataset_type = _get_dataset_type(dataset_type)["dataset_type"]
+            export_media = False
+            # For labels-only export, we don't need an export directory
+            if labels_path is not None:
+                export_dir = None
         else:
-            dataset_type = fot.MediaDirectory
+            io_debug_logger.info(f"🔧 DEBUG: Calling _get_dataset_type for: {dataset_type}")
+            try:
+                dataset_type_result = _get_dataset_type(dataset_type)
+                io_debug_logger.info(f"🔧 DEBUG: _get_dataset_type returned: {dataset_type_result}")
+                dataset_type = dataset_type_result["dataset_type"]
+                io_debug_logger.info(f"🔧 DEBUG: Final dataset_type set to: {dataset_type}")
+            except Exception as e:
+                io_debug_logger.error(f"🔧 DEBUG: Exception in _get_dataset_type: {e}")
+                io_debug_logger.error(f"🔧 DEBUG: Exception type: {type(e)}")
+                raise
+            # For MEDIA_AND_LABELS exports like COCO, preserve labels_path and export_dir
+            export_media = True
 
-        labels_path = None
-        label_field = None
-        export_media = True
-    elif export_type == "LABELS_ONLY":
-        dataset_type = _get_dataset_type(dataset_type)["dataset_type"]
-        export_media = False
-    else:
-        dataset_type = _get_dataset_type(dataset_type)["dataset_type"]
-        labels_path = None
-        export_media = True
+        if dataset_type is fot.CSVDataset:
+            if "fields" not in kwargs:
+                kwargs["fields"] = csv_fields
 
-    if labels_path is not None:
-        export_dir = None
+            label_field = None
 
-    if dataset_type is fot.CSVDataset:
-        if "fields" not in kwargs:
-            kwargs["fields"] = csv_fields
+        if dataset_type is fot.GeoJSONDataset:
+            if "location_field" not in kwargs:
+                kwargs["location_field"] = label_field
 
-        label_field = None
+            label_field = None
 
-    if dataset_type is fot.GeoJSONDataset:
-        if "location_field" not in kwargs:
-            kwargs["location_field"] = label_field
+        if abs_paths is not None:
+            if "abs_paths" not in kwargs:
+                kwargs["abs_paths"] = abs_paths
 
-        label_field = None
+        io_debug_logger.info("🔧 DEBUG: About to call target_view.export()")
+        io_debug_logger.info(f"🔧 DEBUG: Final export_dir: {export_dir}")
+        io_debug_logger.info(f"🔧 DEBUG: Final dataset_type: {dataset_type}")
+        io_debug_logger.info(f"🔧 DEBUG: Final labels_path: {labels_path}")
+        io_debug_logger.info(f"🔧 DEBUG: Final label_field: {label_field}")
+        io_debug_logger.info(f"🔧 DEBUG: Final export_media: {export_media}")
+        io_debug_logger.info(f"🔧 DEBUG: Final kwargs: {kwargs}")
+        
+        # Import os to check paths
+        import os
+        
+        # Log the absolute paths we're working with
+        if export_dir:
+            abs_export_dir = os.path.abspath(export_dir)
+            io_debug_logger.info(f"🔧 DEBUG: Absolute export_dir: {abs_export_dir}")
+            io_debug_logger.info(f"🔧 DEBUG: export_dir exists: {os.path.exists(abs_export_dir)}")
+            if os.path.exists(abs_export_dir):
+                io_debug_logger.info(f"🔧 DEBUG: export_dir contents before export: {os.listdir(abs_export_dir)}")
+        
+        if labels_path:
+            abs_labels_path = os.path.abspath(labels_path)
+            io_debug_logger.info(f"🔧 DEBUG: Absolute labels_path: {abs_labels_path}")
+            io_debug_logger.info(f"🔧 DEBUG: labels_path parent dir: {os.path.dirname(abs_labels_path)}")
+            io_debug_logger.info(f"🔧 DEBUG: labels_path parent exists: {os.path.exists(os.path.dirname(abs_labels_path))}")
+        
+        io_debug_logger.info(f"🔧 DEBUG: target_view has {len(target_view)} samples")
+        io_debug_logger.info(f"🔧 DEBUG: target_view media_type: {target_view.media_type}")
+        
+        try:
+            target_view.export(
+                export_dir=export_dir,
+                dataset_type=dataset_type,
+                labels_path=labels_path,
+                label_field=label_field,
+                export_media=export_media,
+                **kwargs,
+            )
+            
+            io_debug_logger.info("🔧 DEBUG: target_view.export() completed successfully")
+            
+            # Check what files were created
+            if export_dir:
+                abs_export_dir = os.path.abspath(export_dir)
+                if os.path.exists(abs_export_dir):
+                    io_debug_logger.info(f"🔧 DEBUG: export_dir contents after export: {os.listdir(abs_export_dir)}")
+            
+            if labels_path:
+                abs_labels_path = os.path.abspath(labels_path)
+                io_debug_logger.info(f"🔧 DEBUG: labels_path exists after export: {os.path.exists(abs_labels_path)}")
+                if os.path.exists(abs_labels_path):
+                    io_debug_logger.info(f"🔧 DEBUG: labels_path file size: {os.path.getsize(abs_labels_path)} bytes")
+                parent_dir = os.path.dirname(abs_labels_path)
+                if os.path.exists(parent_dir):
+                    io_debug_logger.info(f"🔧 DEBUG: labels_path parent dir contents: {os.listdir(parent_dir)}")
+                    
+        except Exception as e:
+            io_debug_logger.error(f"🔧 DEBUG: Export failed with exception: {e}")
+            io_debug_logger.error(f"🔧 DEBUG: Exception type: {type(e)}")
+            import traceback
+            io_debug_logger.error(f"🔧 DEBUG: Traceback: {traceback.format_exc()}")
+            raise
 
-    if abs_paths is not None:
-        if "abs_paths" not in kwargs:
-            kwargs["abs_paths"] = abs_paths
-
-    target_view.export(
-        export_dir=export_dir,
-        dataset_type=dataset_type,
-        labels_path=labels_path,
-        label_field=label_field,
-        export_media=export_media,
-        **kwargs,
-    )
+    except Exception as e:
+        io_debug_logger.error(f"🔧 DEBUG: _export_samples failed with exception: {e}")
+        io_debug_logger.error(f"🔧 DEBUG: Exception type: {type(e)}")
+        import traceback
+        io_debug_logger.error(f"🔧 DEBUG: Traceback: {traceback.format_exc()}")
+        raise
 
 
 def _estimate_export_size(view, export_type, fields):
@@ -2322,8 +2487,7 @@ _DATASET_TYPES = [
         "dataset_type": fot.COCODetectionDataset,
         "media_types": [fom.IMAGE],
         "label_types": ["detections", "segmentations", "keypoints"],
-        "labels_path_type": "file",
-        "labels_path_ext": ".json",
+        "labels_path_type": "directory",
         "import": True,
         "export": True,
         "export_labels_only": True,
